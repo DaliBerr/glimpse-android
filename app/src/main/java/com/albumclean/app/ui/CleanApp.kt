@@ -106,7 +106,8 @@ fun CleanApp(model: PhotoViewModel, onPermission: () -> Unit, onSettings: () -> 
                 }, label = "page") { page ->
                     if (page == "pending") PendingScreen(state, onBack = { route = "home" }, onRestore = model::restore,
                         onOpen = { detailKey = it.key }, onDelete = { confirmDelete = true }, onPermission = onPermission)
-                    else HomeScreen(state, onSettings = { settings = true }, onPermission = onPermission, onSystemSettings = onSettings,
+                    else HomeScreen(state, route == "home" && detail == null && !settings && !confirmReset && isResumed(),
+                        onSettings = { settings = true }, onPermission = onPermission, onSystemSettings = onSettings,
                         onRefresh = { model.refresh() }, onUndo = model::undo, onDecide = model::decide,
                         onOpen = { detailKey = it.key }, onShare = onShare, onPending = { route = "pending" })
                 }
@@ -173,8 +174,8 @@ fun CleanApp(model: PhotoViewModel, onPermission: () -> Unit, onSettings: () -> 
 }
 
 @Composable
-private fun HomeScreen(state: CleanState, onSettings: () -> Unit, onPermission: () -> Unit, onSystemSettings: () -> Unit,
-    onRefresh: () -> Unit, onUndo: () -> Unit, onDecide: (Choice) -> Unit, onOpen: (Photo) -> Unit, onShare: (Photo) -> Unit, onPending: () -> Unit) {
+private fun HomeScreen(state: CleanState, active: Boolean, onSettings: () -> Unit, onPermission: () -> Unit, onSystemSettings: () -> Unit,
+    onRefresh: () -> Unit, onUndo: () -> Unit, onDecide: (Choice) -> kotlinx.coroutines.Job?, onOpen: (Photo) -> Unit, onShare: (Photo) -> Unit, onPending: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxSize().padding(horizontal = 22.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -214,7 +215,7 @@ private fun HomeScreen(state: CleanState, onSettings: () -> Unit, onPermission: 
                     BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                         if (maxWidth > 500.dp && maxHeight < 400.dp) {
                             Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
-                                SwipeCard(photo, !state.busy, Modifier.weight(1.15f).fillMaxHeight(), onDecide, { onOpen(photo) })
+                                SwipeCard(photo, state.next, active, !state.busy, Modifier.weight(1.15f).fillMaxHeight(), onDecide, { onOpen(photo) })
                                 Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.Center) {
                                     PhotoMetadata(photo)
                                     Text("← / ↓ 待删除     ↑ / → 保留", Modifier.fillMaxWidth().padding(top = 15.dp), color = colors.onSurfaceVariant, fontSize = 12.sp)
@@ -222,7 +223,7 @@ private fun HomeScreen(state: CleanState, onSettings: () -> Unit, onPermission: 
                                 }
                             }
                         } else Column {
-                            SwipeCard(photo, !state.busy, Modifier.weight(1f).fillMaxWidth(), onDecide, { onOpen(photo) })
+                            SwipeCard(photo, state.next, active, !state.busy, Modifier.weight(1f).fillMaxWidth(), onDecide, { onOpen(photo) })
                             PhotoMetadata(photo)
                             Text("← / ↓ 待删除        ↑ / → 保留", Modifier.align(Alignment.CenterHorizontally).padding(top = 3.dp), color = colors.onSurfaceVariant, fontSize = 11.sp, letterSpacing = .8.sp)
                             ActionBar(photo, state, onUndo, onDecide, { onShare(photo) })
@@ -297,7 +298,8 @@ private fun PhotoMetadata(photo: Photo) {
 }
 
 @Composable
-private fun SwipeCard(photo: Photo, enabled: Boolean, modifier: Modifier, onChoice: (Choice) -> Unit, onOpen: () -> Unit) {
+internal fun SwipeCard(photo: Photo, next: Photo?, active: Boolean, enabled: Boolean, modifier: Modifier,
+    onChoice: (Choice) -> kotlinx.coroutines.Job?, onOpen: () -> Unit) = key(photo.key) {
     val colors = MaterialTheme.colorScheme
     val offset = remember(photo.key) { Animatable(Offset.Zero, Offset.VectorConverter) }
     val coroutineScope = rememberCoroutineScope()
@@ -305,7 +307,7 @@ private fun SwipeCard(photo: Photo, enabled: Boolean, modifier: Modifier, onChoi
     val density = LocalDensity.current
     val threshold = with(density) { 82.dp.toPx() }
     var exiting by remember(photo.key) { mutableStateOf(false) }
-    val latestEnabled by rememberUpdatedState(enabled)
+    val latestEnabled by rememberUpdatedState(enabled && active)
     val latestOnChoice by rememberUpdatedState(onChoice)
     val latestOnOpen by rememberUpdatedState(onOpen)
     val choice = swipeChoice(offset.value.x, offset.value.y, threshold / 3)
@@ -314,7 +316,16 @@ private fun SwipeCard(photo: Photo, enabled: Boolean, modifier: Modifier, onChoi
         contentDescription = "照片卡片：${photo.name}。轻触查看详情，左滑或下滑待删除，右滑或上滑保留。"
         onClick("查看照片详情") { onOpen(); true }
     }, contentAlignment = Alignment.Center) {
-        Box(Modifier.fillMaxSize().padding(horizontal = 14.dp).graphicsLayer { rotationZ = 3f; scaleX = .96f; scaleY = .96f }.clip(RoundedCornerShape(26.dp)).background(colors.surfaceVariant))
+        if (next != null) key(next.key) {
+            Box(Modifier.fillMaxSize().graphicsLayer {
+                val progress = (maxOf(abs(offset.value.x), abs(offset.value.y)) / threshold).coerceIn(0f, 1f)
+                scaleX = .96f + .04f * progress
+                scaleY = scaleX
+            }.clip(RoundedCornerShape(25.dp)).background(colors.surface).testTag("next_card")
+                .semantics { hideFromAccessibility() }) {
+                PhotoImage(next, Modifier.fillMaxSize(), preview = true)
+            }
+        }
         Box(Modifier.fillMaxSize().graphicsLayer {
             translationX = offset.value.x; translationY = offset.value.y
             rotationZ = (offset.value.x / threshold * 5).coerceIn(-13f, 13f)
@@ -353,19 +364,23 @@ private fun SwipeCard(photo: Photo, enabled: Boolean, modifier: Modifier, onChoi
                                 val horizontal = abs(delta.x) >= abs(delta.y)
                                 val target = if (horizontal) Offset(if (delta.x > 0) size.width * 1.4f else -size.width * 1.4f, delta.y) else Offset(delta.x, if (delta.y > 0) size.height * 1.4f else -size.height * 1.4f)
                                 offset.animateTo(target, tween(180, easing = FastOutLinearInEasing))
-                                latestOnChoice(decided)
-                                offset.snapTo(Offset.Zero); exiting = false
+                                latestOnChoice(decided)?.join()
+                                // Success replaces this keyed card. Recover only if saving left it on screen.
+                                withFrameNanos { }
+                                offset.animateTo(Offset.Zero, spring(stiffness = Spring.StiffnessMedium))
+                                exiting = false
                             } else offset.animateTo(Offset.Zero, spring(dampingRatio = .7f, stiffness = Spring.StiffnessMedium))
                         }
                     }
                 }
             }.semantics { contentDescription = "照片卡片：${photo.name}。轻触查看详情，左滑或下滑待删除，右滑或上滑保留。" }) {
-            AnimatedContent(photo, transitionSpec = { (fadeIn(tween(230)) + scaleIn(tween(230), initialScale = .96f)) togetherWith fadeOut(tween(100)) }, label = "photo") {
-                PhotoImage(it, Modifier.fillMaxSize())
-            }
+            val gif = rememberGif(photo, active)
+            val clip = rememberClip(photo)
+            if (gif != null) GifImage(gif, photo) else PhotoImage(photo, Modifier.fillMaxSize())
+            if (clip != null) MotionPlayback(photo, clip, active, detail = false)
             Box(Modifier.fillMaxWidth().height(66.dp).align(Alignment.TopCenter).background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = .22f), Color.Transparent))))
-            Surface(shape = RoundedCornerShape(12.dp), color = Color.Black.copy(alpha = .38f), modifier = Modifier.align(Alignment.TopStart).padding(14.dp)) {
-                Row(Modifier.padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) { Glyph("shuffle", Modifier.size(13.dp), Color.White); Text("随机抽取", fontSize = 10.sp, color = Color.White, modifier = Modifier.padding(start = 6.dp)) }
+            if (clip == null) Surface(shape = RoundedCornerShape(12.dp), color = Color.Black.copy(alpha = .38f), modifier = Modifier.align(Alignment.TopStart).padding(14.dp)) {
+                Row(Modifier.padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) { Glyph(if (gif != null) "motion" else "shuffle", Modifier.size(13.dp), Color.White); Text(if (gif != null) "GIF" else "随机抽取", fontSize = 10.sp, color = Color.White, modifier = Modifier.padding(start = 6.dp)) }
             }
             Surface(onClick = onOpen, shape = CircleShape, color = Color.Black.copy(alpha = .38f), modifier = Modifier.align(Alignment.TopEnd).padding(14.dp).size(34.dp)) { Box(contentAlignment = Alignment.Center) { Glyph("zoom", Modifier.size(17.dp), Color.White) } }
             if (choice != null) {
@@ -378,7 +393,7 @@ private fun SwipeCard(photo: Photo, enabled: Boolean, modifier: Modifier, onChoi
 }
 
 @Composable
-private fun ActionBar(photo: Photo?, state: CleanState, onUndo: () -> Unit, onDecide: (Choice) -> Unit, onShare: () -> Unit) {
+private fun ActionBar(photo: Photo?, state: CleanState, onUndo: () -> Unit, onDecide: (Choice) -> kotlinx.coroutines.Job?, onShare: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val haptic = LocalHapticFeedback.current
     Row(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 1.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
@@ -461,7 +476,10 @@ private fun DetailScreen(photo: Photo, onClose: () -> Unit, onShare: () -> Unit)
                 IconControl("分享原图", "share", onShare, Modifier.testTag("detail_share"), Color.White)
             }
             Box(Modifier.weight(1f).fillMaxWidth().testTag("zoom_view"), contentAlignment = Alignment.Center) {
-                ZoomPhoto(photo, Modifier.fillMaxSize(), onScale = { scale = it }, onError = { error = true })
+                val active = isResumed()
+                ZoomPhoto(photo, Modifier.fillMaxSize(), onScale = { scale = it }, onError = { error = true }, gif = rememberGif(photo, active))
+                val clip = rememberClip(photo)
+                if (clip != null) MotionPlayback(photo, clip, active, detail = true, zoomed = scale > 1.01f)
                 if (error) Text("无法读取照片，请检查访问权限。", color = Color.White, fontSize = 13.sp)
                 Surface(color = Color.Black.copy(alpha = .5f), shape = RoundedCornerShape(9.dp), modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp)) {
                     Text(String.format(Locale.CHINA, "%.1f×", scale), color = Color.White, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
@@ -494,6 +512,7 @@ internal fun Glyph(name: String, modifier: Modifier = Modifier.size(23.dp), colo
         fun circle(x: Float, y: Float, r: Float) = drawCircle(color, r * u, Offset(x * u, y * u), style = Stroke(stroke))
         fun rect(x: Float, y: Float, w: Float, h: Float, r: Float = 2f) = drawRoundRect(color, Offset(x * u, y * u), Size(w * u, h * u), CornerRadius(r * u), style = Stroke(stroke))
         when (name) {
+            "motion" -> { circle(12f, 12f, 9.5f); circle(12f, 12f, 5.5f); circle(12f, 12f, 1f) }
             "check" -> { line(5f, 12f, 10f, 17f); line(10f, 17f, 20f, 7f) }
             "trash" -> { line(4f, 6f, 20f, 6f); rect(7f, 3f, 10f, 3f, 1f); rect(6f, 6f, 12f, 15f); line(10f, 10f, 10f, 17f); line(14f, 10f, 14f, 17f) }
             "share" -> { circle(6f, 12f, 2.4f); circle(18f, 5f, 2.4f); circle(18f, 19f, 2.4f); line(8f, 11f, 16f, 6f); line(8f, 13f, 16f, 18f) }

@@ -30,6 +30,7 @@ data class CleanState(
     val error: String? = null,
 ) {
     val current: Photo? get() = deck.firstOrNull()?.let { key -> photos.find { it.key == key } }
+    val next: Photo? get() = deck.getOrNull(1)?.let { key -> photos.find { it.key == key } }
     val pending: List<Photo> get() = decisions.filter { it.choice == Choice.DELETE }.map { it.photo }
     val kept: Int get() = decisions.count { it.choice == Choice.KEEP }
     val undo: Decision? get() = decisions.lastOrNull { it.choice != Choice.DELETED }
@@ -68,12 +69,12 @@ class PhotoViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun decide(choice: Choice) {
+    fun decide(choice: Choice): kotlinx.coroutines.Job? {
         val snapshot = state.value
-        val photo = snapshot.current ?: return
-        if (snapshot.busy || choice == Choice.DELETED) return
+        val photo = snapshot.current ?: return null
+        if (snapshot.busy || choice == Choice.DELETED) return null
         mutableState.value = snapshot.copy(saving = true)
-        viewModelScope.launch {
+        return viewModelScope.launch {
             mutex.withLock {
                 try {
                     repository.decide(photo, choice)

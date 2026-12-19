@@ -59,6 +59,10 @@ Windows 中文路径使用 `android.overridePathCheck=true`。插件仓库中的
 - `data/Photo.kt`：照片元数据、格式化和滑动/队列规则。
 - `ui/CleanApp.kt`：主界面、清单、外观设置及滑动动画。
 - `ui/PhotoImage.kt`：异步照片解码、内存缓存和原生缩放视图。
+- `data/MotionPhoto.kt` 读取当前照片的 XMP、三星 SEF 目录或 HEIC / AVIF 的 mpvd 数据块，检查内嵌 MP4 的范围。
+- `ui/MotionPlayback.kt` 使用 Media3 读取原始照片内的视频片段，首帧就绪前保留封面，离开后释放播放器。
+
+前后两张卡片使用同一份静态预览缓存。底层只解码静态图片，当前图和详情图按页面可见性启动 GIF 或视频。GIF 通过系统 AnimatedImageDrawable 解码，限制为 200 万像素、最长边 2048 像素。动态照片的 XMP 探测范围为文件开头 192 KiB。分离的照片与视频暂不配对。
 
 详情图先显示预览，再根据设备内存解码更高清版本；最长边最多 8192 像素、总像素最多 1600 万，以限制超大照片的内存占用。分享始终使用原始文件。
 

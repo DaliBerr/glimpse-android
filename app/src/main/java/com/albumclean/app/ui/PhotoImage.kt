@@ -6,6 +6,9 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.ImageDecoder
 import android.graphics.Paint
+import android.graphics.drawable.AnimatedImageDrawable
+import android.graphics.drawable.Drawable
+import android.widget.ImageView
 import android.net.Uri
 import android.view.GestureDetector
 import android.view.MotionEvent
@@ -21,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -34,22 +38,62 @@ private val imageCache = object : android.util.LruCache<String, Bitmap>(24 * 102
     override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
 }
 
-internal fun decode(context: Context, uri: String, maxPixels: Int, maxEdge: Int): Bitmap {
-    return ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, Uri.parse(uri))) { decoder, info, _ ->
+private fun sizeFor(maxPixels: Int, maxEdge: Int) =
+    ImageDecoder.OnHeaderDecodedListener { decoder, info, _ ->
         val w = info.size.width
         val h = info.size.height
         val factor = min(1.0, min(maxEdge.toDouble() / maxOf(w, h), sqrt(maxPixels.toDouble() / (w.toDouble() * h))))
         decoder.setTargetSize(maxOf(1, (w * factor).toInt()), maxOf(1, (h * factor).toInt()))
         decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
     }
+
+internal fun decode(context: Context, uri: String, maxPixels: Int, maxEdge: Int): Bitmap =
+    ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, Uri.parse(uri)), sizeFor(maxPixels, maxEdge))
+
+internal val Photo.isGif get() = mimeType.equals("image/gif", true) || name.endsWith(".gif", true)
+
+@Composable
+internal fun rememberGif(photo: Photo, active: Boolean): AnimatedImageDrawable? {
+    val context = LocalContext.current
+    if (!active || !photo.isGif) return null
+    val gif by produceState<AnimatedImageDrawable?>(null, photo.key) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                ImageDecoder.decodeDrawable(
+                    ImageDecoder.createSource(context.contentResolver, Uri.parse(photo.uri)),
+                    sizeFor(2_000_000, 2048)
+                ) as? AnimatedImageDrawable
+            }.getOrNull()
+        }
+    }
+    DisposableEffect(gif) {
+        val drawable = gif
+        drawable?.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
+        drawable?.start()
+        onDispose { drawable?.stop(); drawable?.callback = null }
+    }
+    return gif
 }
 
 @Composable
-fun PhotoImage(photo: Photo, modifier: Modifier = Modifier, thumbnail: Boolean = false) {
+internal fun GifImage(gif: AnimatedImageDrawable, photo: Photo) {
+    AndroidView(factory = { context ->
+        ImageView(context).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "照片：${photo.name}"
+            setImageDrawable(gif)
+        }
+    }, modifier = Modifier.fillMaxSize().testTag("gif_playback"))
+}
+
+@Composable
+fun PhotoImage(photo: Photo, modifier: Modifier = Modifier, thumbnail: Boolean = false, preview: Boolean = false) {
     val context = LocalContext.current
     var retry by remember(photo.key) { mutableIntStateOf(0) }
     val cacheKey = "${photo.key}:$thumbnail"
-    val loaded by produceState<LoadedImage?>(null, cacheKey, retry) {
+    val cached = remember(cacheKey) { imageCache.get(cacheKey)?.let { LoadedImage(it) } }
+    val loaded by produceState<LoadedImage?>(cached, cacheKey, retry) {
+        if (cached != null) return@produceState
         value = withContext(Dispatchers.IO) {
             imageCache.get(cacheKey)?.let { return@withContext LoadedImage(it) }
             try {
@@ -61,7 +105,8 @@ fun PhotoImage(photo: Photo, modifier: Modifier = Modifier, thumbnail: Boolean =
     }
     Box(modifier, contentAlignment = Alignment.Center) {
         when {
-            loaded?.bitmap != null -> Image(loaded!!.bitmap!!.asImageBitmap(), "照片：${photo.name}", Modifier.fillMaxSize(), contentScale = if (thumbnail) ContentScale.Crop else ContentScale.Fit)
+            loaded?.bitmap != null -> Image(loaded!!.bitmap!!.asImageBitmap(), if (preview) null else "照片：${photo.name}", Modifier.fillMaxSize(), contentScale = if (thumbnail) ContentScale.Crop else ContentScale.Fit)
+            preview -> Unit
             loaded?.error == true -> Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.clickable { retry++ }.padding(12.dp)) {
                 Text("暂时无法读取", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 if (!thumbnail) Text("轻触重试 · 或重新授权照片", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
@@ -72,19 +117,29 @@ fun PhotoImage(photo: Photo, modifier: Modifier = Modifier, thumbnail: Boolean =
 }
 
 @Composable
-fun ZoomPhoto(photo: Photo, modifier: Modifier = Modifier, onScale: (Float) -> Unit, onError: () -> Unit) {
+fun ZoomPhoto(photo: Photo, modifier: Modifier = Modifier, onScale: (Float) -> Unit, onError: () -> Unit, gif: AnimatedImageDrawable? = null) {
     val currentOnScale by rememberUpdatedState(onScale)
     val currentOnError by rememberUpdatedState(onError)
     key(photo.key) {
-        AndroidView(factory = { ZoomPhotoView(it, photo.uri, { scale -> currentOnScale(scale) }, { currentOnError() }) }, modifier = modifier)
+        AndroidView(factory = { ZoomPhotoView(it, photo.uri, photo.isGif, { scale -> currentOnScale(scale) }, { currentOnError() }) },
+            update = { it.animationImage = gif }, modifier = modifier)
     }
 }
 
 /** A dedicated viewer keeps two-finger gestures isolated from the sorting card. */
-class ZoomPhotoView(context: Context, private val uri: String, private val onScale: (Float) -> Unit, private val onError: () -> Unit) : View(context) {
+class ZoomPhotoView(context: Context, private val uri: String, private val isGif: Boolean, private val onScale: (Float) -> Unit, private val onError: () -> Unit) : View(context) {
     private var scope: CoroutineScope? = null
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private var bitmap: Bitmap? = null
+    var animationImage: AnimatedImageDrawable? = null
+        set(value) {
+            if (field === value) return
+            field?.callback = null
+            field = value
+            value?.callback = this
+            invalidate()
+        }
+    override fun verifyDrawable(who: Drawable) = who === animationImage || super.verifyDrawable(who)
     private var zoom = 1f
     private var panX = 0f
     private var panY = 0f
@@ -123,6 +178,7 @@ class ZoomPhotoView(context: Context, private val uri: String, private val onSca
             try {
                 bitmap = withContext(Dispatchers.IO) { decode(context, uri, 3_000_000, 2048) }
                 recalculateFit(); invalidate()
+                if (isGif) return@launch
                 // Upgrade after the preview appears. Bound allocation for very large panoramas.
                 val memoryClass = (context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager).memoryClass
                 val maxPixels = min(16_000_000, memoryClass * 1024 * 1024 / 12)
@@ -155,7 +211,13 @@ class ZoomPhotoView(context: Context, private val uri: String, private val onSca
             canvas.save()
             canvas.translate(width / 2f + panX, height / 2f + panY)
             canvas.scale(fit * zoom, fit * zoom)
-            canvas.drawBitmap(it, -it.width / 2f, -it.height / 2f, paint)
+            canvas.translate(-it.width / 2f, -it.height / 2f)
+            val gif = animationImage
+            if (gif == null) canvas.drawBitmap(it, 0f, 0f, paint)
+            else {
+                gif.setBounds(0, 0, it.width, it.height)
+                gif.draw(canvas)
+            }
             canvas.restore()
         }
     }
